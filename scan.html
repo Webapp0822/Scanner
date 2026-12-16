@@ -20,10 +20,10 @@ body{display:flex;flex-direction:column;min-height:100dvh;padding:env(safe-area-
 header{display:flex;align-items:center;gap:10px;padding:12px 14px;font-weight:700;font-size:17px}
 header span.sub{margin-left:auto;font-weight:500;font-size:13px;opacity:.75}
 #stage{position:relative;flex:1;min-height:260px;background:#000;display:flex;align-items:center;justify-content:center;overflow:hidden}
-#reader{width:100%;max-width:640px}
-#reader video{width:100%!important;height:auto!important;max-height:70vh;object-fit:cover}
+#reader{width:100%;max-width:640px;min-height:240px;background:#000}
+#reader video{display:block!important;width:100%!important;height:auto!important;min-height:240px;max-height:70vh;object-fit:cover;background:#000}
 .frame{position:absolute;inset:0;pointer-events:none;display:flex;align-items:center;justify-content:center}
-.frame i{width:78%;max-width:420px;aspect-ratio:1.5;border:3px solid rgba(94,234,212,.9);border-radius:16px;box-shadow:0 0 0 999px rgba(0,0,0,.35)}
+.frame i{width:78%;max-width:420px;aspect-ratio:1.5;border:3px solid rgba(94,234,212,.9);border-radius:16px;box-shadow:none}
 .panel{padding:12px 14px;background:#10262a}
 .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
 button,.btn{flex:1 1 130px;min-height:48px;border:0;border-radius:12px;background:#1f3b3f;color:#fff;font-size:16px;font-weight:600;cursor:pointer;padding:0 12px;display:inline-flex;align-items:center;justify-content:center;gap:6px}
@@ -87,27 +87,87 @@ label.chk{display:flex;align-items:center;gap:8px;font-size:15px;opacity:.9;marg
       if (!$('stay').checked) setTimeout(() => { try { window.close(); } catch (e) { /* ignore */ } }, 900);
     } else {
       $('dnote').textContent = 'This page is not linked to the app tab. The code was copied – paste it into the app search box.';
-      try { navigator.clipboard.writeText(code); } catch (e) { /* ignore */ }
+      try { navigator.clipboard.writeText(code).catch(() => { }); } catch (e) { /* ignore */ }
     }
   }
-  function stop() { if (scanner) { const s = scanner; scanner = null; try { s.stop().then(() => s.clear()).catch(() => { }); } catch (e) { /* ignore */ } } }
+  /* Two engines: the phone's own barcode reader (BarcodeDetector - Chrome / Android, fast and accurate), else the html5-qrcode library (iPhone / Safari / desktop). */
+  let stream = null, track = null, timer = null, vid = null, cams = [], camIdx = -1, engine = '';
+  const store = { get: k => { try { return localStorage.getItem(k); } catch (e) { return null; } }, set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } } };
+  const isBack = c => /back|rear|environment|world|后|後|belakang/i.test(c.label || '');
+  const WANT = ['ean_13', 'ean_8', 'upc_a', 'upc_e', 'code_128', 'code_39', 'code_93', 'itf', 'codabar', 'qr_code', 'data_matrix'];
+  function stop() {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (stream) { try { stream.getTracks().forEach(t => t.stop()); } catch (e) { /* ignore */ } stream = null; track = null; }
+    $('reader').innerHTML = ''; vid = null;
+    if (scanner) { const s = scanner; scanner = null; try { s.stop().then(() => s.clear()).catch(() => { }); } catch (e) { /* ignore */ } }
+  }
+  async function listCams() {
+    try { cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput'); } catch (e) { cams = []; }
+  }
+  /** Opens the camera: the one used last time, else the BACK camera, in high resolution with continuous focus. */
+  async function openStream() {
+    const hd = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+    const saved = store.get('scanCam');
+    let st = null;
+    if (camIdx >= 0 && cams[camIdx]) st = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ deviceId: { exact: cams[camIdx].deviceId } }, hd), audio: false });
+    else {
+      if (saved) { try { st = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ deviceId: { exact: saved } }, hd), audio: false }); } catch (e) { st = null; } }
+      if (!st) { try { st = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ facingMode: { exact: 'environment' } }, hd), audio: false }); } catch (e) { st = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ facingMode: { ideal: 'environment' } }, hd), audio: false }); } }
+    }
+    await listCams();                                   // labels are only visible after permission is given
+    const cur = st.getVideoTracks()[0].getSettings().deviceId;
+    camIdx = cams.findIndex(c => c.deviceId === cur);
+    // if the phone gave us a front camera although a back one exists, use the back one
+    const label = camIdx >= 0 ? cams[camIdx].label : '';
+    if (!saved && /front|user|selfie|前|depan/i.test(label)) { const bk = cams.findIndex(isBack); if (bk >= 0 && bk !== camIdx) { st.getTracks().forEach(t => t.stop()); camIdx = bk; st = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ deviceId: { exact: cams[bk].deviceId } }, hd), audio: false }); } }
+    return st;
+  }
+  async function startNative() {
+    stream = await openStream(); track = stream.getVideoTracks()[0];
+    vid = document.createElement('video'); vid.setAttribute('playsinline', ''); vid.muted = true; vid.autoplay = true; vid.style.cssText = 'width:100%;max-height:70vh;object-fit:cover';
+    $('reader').innerHTML = ''; $('reader').appendChild(vid); vid.srcObject = stream; await vid.play();
+    try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { /* not supported */ }
+    let fm = WANT; try { const sup = await BarcodeDetector.getSupportedFormats(); fm = WANT.filter(x => sup.indexOf(x) >= 0); } catch (e) { /* default */ }
+    const det = new BarcodeDetector({ formats: fm }); let work = false;
+    timer = setInterval(async () => {
+      if (work || !vid || vid.readyState < 2) return; work = true;
+      try { const r = await det.detect(vid); if (r && r.length) send(r[0].rawValue); } catch (e) { /* frame not ready */ }
+      work = false;
+    }, 120);
+    engine = 'native';
+    vid.onclick = () => { try { track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { /* ignore */ } };
+  }
+  async function startLib() {
+    await listCams();
+    const f = Html5QrcodeSupportedFormats;
+    scanner = new Html5Qrcode('reader', { formatsToSupport: [f.EAN_13, f.EAN_8, f.UPC_A, f.UPC_E, f.CODE_128, f.CODE_39, f.CODE_93, f.ITF, f.CODABAR, f.QR_CODE, f.DATA_MATRIX], verbose: false });
+    const hd = { width: { ideal: 1280 }, height: { ideal: 720 } };
+    const cam = camIdx >= 0 && cams[camIdx] ? { deviceId: { exact: cams[camIdx].deviceId } } : { facingMode: 'environment' };
+    await scanner.start(cam, { fps: 15, videoConstraints: Object.assign({}, cam, hd), qrbox: (w, h) => ({ width: Math.floor(w * .92), height: Math.floor(Math.min(h * .8, w * .55)) }), disableFlip: true }, txt => send(txt), () => { });
+    track = null; engine = 'library';
+    try { const caps = scanner.getRunningTrackCameraCapabilities(); if (caps && caps.torchFeature && caps.torchFeature().isSupported()) $('torch').style.display = ''; } catch (e) { /* no torch */ }
+  }
   async function start() {
     stop(); $('scanview').style.display = ''; $('done').style.display = 'none';
-    if (!window.Html5Qrcode) { msg('Scanner library is loading… (needs internet). You can also type the code below.', 'err'); setTimeout(() => { if (window.Html5Qrcode) start(); }, 1500); return; }
+    if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { msg('This browser cannot open the camera. Use the Photo button or type the code.', 'err'); return; }
     try {
-      const f = Html5QrcodeSupportedFormats;
-      scanner = new Html5Qrcode('reader', { formatsToSupport: [f.EAN_13, f.EAN_8, f.UPC_A, f.UPC_E, f.CODE_128, f.CODE_39, f.CODE_93, f.ITF, f.CODABAR, f.QR_CODE, f.DATA_MATRIX], experimentalFeatures: { useBarCodeDetector: true }, verbose: false });
-      await scanner.start({ facingMode: facing }, { fps: 12, aspectRatio: 1.333, qrbox: (w, h) => ({ width: Math.floor(w * .85), height: Math.floor(Math.min(h * .7, w * .6)) }) }, txt => send(txt), () => { });
-      msg('Point the camera at the barcode or QR code', '');
-      try { const cams = await Html5Qrcode.getCameras(); if (cams && cams.length > 1) $('flip').style.display = ''; } catch (e) { /* ignore */ }
-      try { const caps = scanner.getRunningTrackCameraCapabilities(); if (caps && caps.torchFeature && caps.torchFeature().isSupported()) $('torch').style.display = ''; } catch (e) { /* no torch */ }
+      if ('BarcodeDetector' in window) { try { await startNative(); } catch (e) { if (/Permission|NotAllowed|denied/i.test(String(e && (e.name || e.message)))) throw e; stop(); if (!window.Html5Qrcode) throw e; await startLib(); } }
+      else if (window.Html5Qrcode) await startLib();
+      else { msg('Scanner library is loading… (needs internet). You can also type the code below.', 'err'); setTimeout(() => { if (window.Html5Qrcode) start(); }, 1500); return; }
+      const cur = camIdx >= 0 ? cams[camIdx] : null;
+      msg((cur && cur.label ? cur.label : 'Camera') + ' – hold the barcode flat, fill the frame, about 15 cm away. Tap the picture to refocus.', '');
+      $('flip').style.display = cams.length > 1 ? '' : 'none';
+      if (track) { try { const c = track.getCapabilities(); if (c && c.torch) $('torch').style.display = ''; } catch (e) { /* no torch */ } }
     } catch (e) {
-      scanner = null; const n = String((e && (e.name || e.message)) || e);
+      stop(); const n = String((e && (e.name || e.message)) || e);
       msg(/Permission|NotAllowed|denied/i.test(n) ? 'Camera blocked. Allow camera for this page in the browser (address-bar lock icon > Permissions), then press Scan another / reload.' : 'Camera could not start: ' + n + '. Use the Photo button or type the code.', 'err');
     }
   }
-  $('flip').onclick = () => { facing = facing === 'environment' ? 'user' : 'environment'; start(); };
-  $('torch').onclick = async () => { try { torchOn = !torchOn; await scanner.applyVideoConstraints({ advanced: [{ torch: torchOn }] }); } catch (e) { msg('Light not available on this camera.', 'err'); } };
+  $('flip').onclick = () => { if (cams.length > 1) { camIdx = (camIdx + 1) % cams.length; store.set('scanCam', cams[camIdx].deviceId); } start(); };
+  $('torch').onclick = async () => {
+    try { torchOn = !torchOn; if (track) await track.applyConstraints({ advanced: [{ torch: torchOn }] }); else await scanner.applyVideoConstraints({ advanced: [{ torch: torchOn }] }); }
+    catch (e) { msg('Light not available on this camera.', 'err'); }
+  };
   $('go').onclick = () => send($('man').value);
   $('man').onkeydown = e => { if (e.key === 'Enter') send($('man').value); };
   $('again').onclick = start; $('close').onclick = () => { try { window.close(); } catch (e) { /* ignore */ } };
