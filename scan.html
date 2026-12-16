@@ -42,6 +42,7 @@ label.chk{display:flex;align-items:center;gap:8px;font-size:15px;opacity:.9;marg
   <div id="stage"><div id="reader"></div><div class="frame"><i></i></div></div>
   <div class="panel">
     <div id="msg">Starting camera…</div>
+    <div id="diag" style="font-size:12px;opacity:.6;margin:-4px 0 8px;word-break:break-all"></div>
     <div class="row">
       <button id="torch" style="display:none">&#128294; Light</button>
       <button id="flip" style="display:none">&#128260; Switch camera</button>
@@ -62,6 +63,8 @@ label.chk{display:flex;align-items:center;gap:8px;font-size:15px;opacity:.9;marg
 
 <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"
   onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js';document.head.appendChild(s)"></script>
+<script src="https://unpkg.com/@zxing/library@0.21.3/umd/index.min.js"
+  onerror="var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';document.head.appendChild(s)"></script>
 <script>
 (function () {
   'use strict';
@@ -122,20 +125,50 @@ label.chk{display:flex;align-items:center;gap:8px;font-size:15px;opacity:.9;marg
     if (!saved && /front|user|selfie|前|depan/i.test(label)) { const bk = cams.findIndex(isBack); if (bk >= 0 && bk !== camIdx) { st.getTracks().forEach(t => t.stop()); camIdx = bk; st = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ deviceId: { exact: cams[bk].deviceId } }, hd), audio: false }); } }
     return st;
   }
+  let zxr = null, st = { frames: 0, nErr: '', zErr: '', nOk: false };
+  function zxInit() {
+    if (zxr || !window.ZXing) return;
+    try {
+      const Z = window.ZXing, h = new Map(), F = Z.BarcodeFormat;
+      h.set(Z.DecodeHintType.TRY_HARDER, true);
+      h.set(Z.DecodeHintType.POSSIBLE_FORMATS, [F.EAN_13, F.EAN_8, F.UPC_A, F.UPC_E, F.CODE_128, F.CODE_39, F.CODE_93, F.ITF, F.CODABAR, F.QR_CODE, F.DATA_MATRIX]);
+      zxr = new Z.MultiFormatReader(); zxr.setHints(h);
+    } catch (e) { zxr = null; st.zErr = 'init ' + (e && e.message); }
+  }
+  /** Decodes one video frame with ZXing (strong on 1D barcodes). rot = 0 or 90 degrees, so barcodes held upright are read too. */
+  function zxFrame(v, cv, rot) {
+    const Z = window.ZXing, k = Math.min(1, 1280 / Math.max(v.videoWidth, v.videoHeight)), w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
+    cv.width = rot ? h : w; cv.height = rot ? w : h;
+    const g = cv.getContext('2d', { willReadFrequently: true });
+    if (rot) { g.translate(h, 0); g.rotate(Math.PI / 2); }
+    g.drawImage(v, 0, 0, w, h);
+    try { return zxr.decode(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(cv)))).getText(); }
+    catch (e) { if (e && e.name && !/NotFound|Checksum|Format/i.test(e.name)) st.zErr = e.name + ' ' + (e.message || ''); return ''; }
+  }
   async function startNative() {
     stream = await openStream(); track = stream.getVideoTracks()[0];
     vid = document.createElement('video'); vid.setAttribute('playsinline', ''); vid.muted = true; vid.autoplay = true; vid.style.cssText = 'width:100%;max-height:70vh;object-fit:cover';
     $('reader').innerHTML = ''; $('reader').appendChild(vid); vid.srcObject = stream; await vid.play();
     try { await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { /* not supported */ }
-    let fm = WANT; try { const sup = await BarcodeDetector.getSupportedFormats(); fm = WANT.filter(x => sup.indexOf(x) >= 0); } catch (e) { /* default */ }
-    const det = new BarcodeDetector({ formats: fm }); let work = false;
+    zxInit();
+    let det = null;
+    if ('BarcodeDetector' in window) { try { let fm = WANT; try { const sup = await BarcodeDetector.getSupportedFormats(); fm = WANT.filter(x => sup.indexOf(x) >= 0); } catch (e) { /* default */ } det = new BarcodeDetector({ formats: fm }); } catch (e) { det = null; st.nErr = 'ctor ' + (e && e.message); } }
+    if (!det && !zxr) throw new Error('no decoder');
+    st = { frames: 0, nErr: st.nErr, zErr: st.zErr, nOk: false };
+    const cv = document.createElement('canvas'); let work = false, tick = 0;
     timer = setInterval(async () => {
-      if (work || !vid || vid.readyState < 2) return; work = true;
-      try { const r = await det.detect(vid); if (r && r.length) send(r[0].rawValue); } catch (e) { /* frame not ready */ }
+      if (work || !vid || vid.readyState < 2 || !vid.videoWidth) return; work = true; tick++; st.frames++;
+      try {
+        let code = '';
+        if (det) { try { const r = await det.detect(vid); st.nOk = true; if (r && r.length) code = r[0].rawValue; } catch (e) { st.nErr = (e && (e.name + ' ' + e.message)) || 'error'; } }
+        if (!code && zxr && tick % 2 === 0) code = zxFrame(vid, cv, tick % 8 === 0 ? 90 : 0);
+        if (code) send(code);
+      } catch (e) { /* frame not ready */ }
       work = false;
-    }, 120);
-    engine = 'native';
+    }, 110);
+    engine = (det ? 'native' : '') + (det && zxr ? '+' : '') + (zxr ? 'zxing' : '');
     vid.onclick = () => { try { track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }); } catch (e) { /* ignore */ } };
+    const dg = setInterval(() => { if (!timer) { clearInterval(dg); return; } const sz = vid && vid.videoWidth ? vid.videoWidth + 'x' + vid.videoHeight : '?'; $('diag').textContent = 'reader: ' + engine + ' · video ' + sz + ' · frames ' + st.frames + (st.nErr ? ' · native error: ' + st.nErr : '') + (st.zErr ? ' · zxing error: ' + st.zErr : ''); }, 700);
   }
   async function startLib() {
     await listCams();
@@ -151,9 +184,8 @@ label.chk{display:flex;align-items:center;gap:8px;font-size:15px;opacity:.9;marg
     stop(); $('scanview').style.display = ''; $('done').style.display = 'none';
     if (!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)) { msg('This browser cannot open the camera. Use the Photo button or type the code.', 'err'); return; }
     try {
-      if ('BarcodeDetector' in window) { try { await startNative(); } catch (e) { if (/Permission|NotAllowed|denied/i.test(String(e && (e.name || e.message)))) throw e; stop(); if (!window.Html5Qrcode) throw e; await startLib(); } }
-      else if (window.Html5Qrcode) await startLib();
-      else { msg('Scanner library is loading… (needs internet). You can also type the code below.', 'err'); setTimeout(() => { if (window.Html5Qrcode) start(); }, 1500); return; }
+      try { await startNative(); }
+      catch (e) { if (/Permission|NotAllowed|denied/i.test(String(e && (e.name || e.message)))) throw e; stop(); if (!window.Html5Qrcode) throw e; await startLib(); }
       const cur = camIdx >= 0 ? cams[camIdx] : null;
       msg((cur && cur.label ? cur.label : 'Camera') + ' – hold the barcode flat, fill the frame, about 15 cm away. Tap the picture to refocus.', '');
       $('flip').style.display = cams.length > 1 ? '' : 'none';
