@@ -122,7 +122,8 @@ label.chk{display:flex;align-items:center;gap:8px;font-size:15px;opacity:.9;marg
     camIdx = cams.findIndex(c => c.deviceId === cur);
     // if the phone gave us a front camera although a back one exists, use the back one
     const label = camIdx >= 0 ? cams[camIdx].label : '';
-    if (!saved && /front|user|selfie|前|depan/i.test(label)) { const bk = cams.findIndex(isBack); if (bk >= 0 && bk !== camIdx) { st.getTracks().forEach(t => t.stop()); camIdx = bk; st = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ deviceId: { exact: cams[bk].deviceId } }, hd), audio: false }); } }
+    const plain = cams.findIndex(c => isBack(c) && !/dual|triple|ultra|telephoto|wide angle/i.test(c.label || '') || /^back camera$/i.test((c.label || '').trim()));
+    if (!saved && (/front|user|selfie|前|depan/i.test(label) || /dual|triple|ultra/i.test(label)) && plain >= 0 && plain !== camIdx) { const bk = plain; if (true) { st.getTracks().forEach(t => t.stop()); camIdx = bk; st = await navigator.mediaDevices.getUserMedia({ video: Object.assign({ deviceId: { exact: cams[bk].deviceId } }, hd), audio: false }); } }
     return st;
   }
   let zxr = null, st = { frames: 0, nErr: '', zErr: '', nOk: false };
@@ -135,16 +136,28 @@ label.chk{display:flex;align-items:center;gap:8px;font-size:15px;opacity:.9;marg
       zxr = new Z.MultiFormatReader(); zxr.setHints(h);
     } catch (e) { zxr = null; st.zErr = 'init ' + (e && e.message); }
   }
-  /** Decodes one video frame with ZXing (strong on 1D barcodes). rot = 0 or 90 degrees, so barcodes held upright are read too. */
-  function zxFrame(v, cv, rot) {
-    const Z = window.ZXing, k = Math.min(1, 1280 / Math.max(v.videoWidth, v.videoHeight)), w = Math.round(v.videoWidth * k), h = Math.round(v.videoHeight * k);
-    cv.width = rot ? h : w; cv.height = rot ? w : h;
+  /** Tries to read a barcode from one rectangle of a picture (video frame or photo). rot = 90 turns it sideways so upright barcodes are read too. */
+  function zxRect(src, W, H, sx, sy, sw, sh, rot, maxW, cv) {
+    const Z = window.ZXing, k = Math.min(1, maxW / Math.max(sw, sh)), dw = Math.max(8, Math.round(sw * k)), dh = Math.max(8, Math.round(sh * k));
+    cv.width = rot ? dh : dw; cv.height = rot ? dw : dh;
     const g = cv.getContext('2d', { willReadFrequently: true });
-    if (rot) { g.translate(h, 0); g.rotate(Math.PI / 2); }
-    g.drawImage(v, 0, 0, w, h);
+    g.setTransform(1, 0, 0, 1, 0, 0); g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
+    if (rot) { g.translate(dh, 0); g.rotate(Math.PI / 2); }
+    g.drawImage(src, sx, sy, sw, sh, 0, 0, dw, dh);
     try { return zxr.decode(new Z.BinaryBitmap(new Z.HybridBinarizer(new Z.HTMLCanvasElementLuminanceSource(cv)))).getText(); }
-    catch (e) { if (e && e.name && !/NotFound|Checksum|Format/i.test(e.name)) st.zErr = e.name + ' ' + (e.message || ''); return ''; }
+    catch (e) { const t = String((e && (e.name + ' ' + e.message)) || ''); if (!/No MultiFormat|NotFound|Checksum|FormatException|^N /i.test(t)) st.zErr = t; return ''; }
   }
+  /** Several different crops per picture: the middle band at full detail (barcodes are small in a wide frame), the whole frame, and the same turned sideways. */
+  function zxAttempt(src, W, H, n, cv, maxW) {
+    switch (n % 5) {
+      case 0: return zxRect(src, W, H, 0, Math.round(H * .3), W, Math.round(H * .4), 0, maxW, cv);
+      case 1: return zxRect(src, W, H, 0, 0, W, H, 0, 1280, cv);
+      case 2: return zxRect(src, W, H, Math.round(W * .3), 0, Math.round(W * .4), H, 90, maxW, cv);
+      case 3: return zxRect(src, W, H, 0, Math.round(H * .2), W, Math.round(H * .6), 0, maxW, cv);
+      default: return zxRect(src, W, H, 0, 0, W, H, 90, 1280, cv);
+    }
+  }
+  function zxFrame(v, cv, n) { return zxAttempt(v, v.videoWidth, v.videoHeight, n, cv, 1920); }
   async function startNative() {
     stream = await openStream(); track = stream.getVideoTracks()[0];
     vid = document.createElement('video'); vid.setAttribute('playsinline', ''); vid.muted = true; vid.autoplay = true; vid.style.cssText = 'width:100%;max-height:70vh;object-fit:cover';
@@ -161,7 +174,7 @@ label.chk{display:flex;align-items:center;gap:8px;font-size:15px;opacity:.9;marg
       try {
         let code = '';
         if (det) { try { const r = await det.detect(vid); st.nOk = true; if (r && r.length) code = r[0].rawValue; } catch (e) { st.nErr = (e && (e.name + ' ' + e.message)) || 'error'; } }
-        if (!code && zxr && tick % 2 === 0) code = zxFrame(vid, cv, tick % 8 === 0 ? 90 : 0);
+        if (!code && zxr) code = zxFrame(vid, cv, tick);
         if (code) send(code);
       } catch (e) { /* frame not ready */ }
       work = false;
@@ -208,6 +221,7 @@ label.chk{display:flex;align-items:center;gap:8px;font-size:15px;opacity:.9;marg
     try {
       let code = '';
       if (window.BarcodeDetector) { try { const r = await new BarcodeDetector().detect(await createImageBitmap(f)); if (r && r.length) code = r[0].rawValue; } catch (x) { /* next */ } }
+      if (!code) { zxInit(); if (zxr) { try { const bmp = await createImageBitmap(f), cv = document.createElement('canvas'); for (let i = 0; i < 10 && !code; i++) code = zxAttempt(bmp, bmp.width, bmp.height, i, cv, 2200); } catch (x) { /* next */ } } }
       if (!code && window.Html5Qrcode) { const h = new Html5Qrcode('tmp'); try { code = await h.scanFile(f, false); } catch (x) { /* none */ } try { h.clear(); } catch (x) { /* ignore */ } }
       if (code) send(code); else msg('No barcode found in that photo. Move closer and try again.', 'err');
     } finally { busy = false; }
